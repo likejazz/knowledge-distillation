@@ -4,15 +4,19 @@ Knowledge Distillation
 - Mock teacher: larger MLP, pre-trained with plain cross-entropy.
 - Mock student: smaller MLP, trained with train_knowledge_distillation below.
 - Synthetic 2D, 3-class dataset (torch only, no extra deps).
-- Saves a loss/accuracy chart PNG after training.
+- Saves a loss/accuracy chart PNG per method after training.
 
-Methods (select with --method, default kd):
+Methods (select with --method, default all = run each and compare):
 - kd: Hinton, Vinyals & Dean (2015) forward KL / soft-target cross-entropy.
-- on-policy: reverse KL under the student (Agarwal et al. 2024;
-  Thinking Machines Lab 2025).
+- reverse-kl: KL(q || p) instead of KL(p || q). This is only the loss of
+  on-policy distillation (Agarwal et al. 2024; Thinking Machines Lab 2025),
+  not the method itself: a one-step classifier has no student-generated
+  states, so on-policy vs off-policy does not apply here. See
+  train_onpolicy_seq.py for real on-policy distillation over sequences.
 """
 
 import argparse
+import copy
 
 import matplotlib
 import torch
@@ -33,6 +37,7 @@ T = 3.0
 ALPHA = 0.1
 TEACHER_LR = 1e-2
 DISTILL_LR = 3e-4
+METHODS = ("kd", "reverse-kl")
 
 
 def train_knowledge_distillation(
@@ -43,7 +48,7 @@ def train_knowledge_distillation(
     device,
     T=3.0,
     alpha=0.1,
-    on_policy=False,
+    reverse_kl=False,
 ):
     teacher.eval()
     student.train()
@@ -64,7 +69,7 @@ def train_knowledge_distillation(
         log_p = F.log_softmax(v / T, dim=-1)
         log_q = F.log_softmax(z / T, dim=-1)
         # kl_div(input, target) = KL(target || input)
-        if on_policy:
+        if reverse_kl:
             C = F.kl_div(log_p, log_q, reduction="batchmean", log_target=True)
         else:
             C = F.kl_div(log_q, log_p, reduction="batchmean", log_target=True)
@@ -105,36 +110,30 @@ def make_synthetic_data(n=N_SAMPLES, num_classes=NUM_CLASSES, seed=SEED):
     return X[perm], y[perm]
 
 
-class TeacherNet(nn.Module):
-    """Mock teacher: wider & deeper MLP."""
+class MLP(nn.Module):
+    """MLP classifier over 2D inputs: n_layers hidden layers of width hidden."""
 
-    def __init__(self, num_classes=NUM_CLASSES):
+    def __init__(self, hidden, n_layers):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(2, 128),
-            nn.ReLU(),
-            nn.Linear(128, 128),
-            nn.ReLU(),
-            nn.Linear(128, num_classes),
-        )
+        layers, d = [], 2
+        for _ in range(n_layers):
+            layers += [nn.Linear(d, hidden), nn.ReLU()]
+            d = hidden
+        layers.append(nn.Linear(d, NUM_CLASSES))
+        self.net = nn.Sequential(*layers)
 
     def forward(self, x):
         return self.net(x)
 
 
-class StudentNet(nn.Module):
-    """Mock student: small single-hidden-layer MLP."""
+class TeacherNet(MLP):
+    def __init__(self):
+        super().__init__(hidden=128, n_layers=2)
 
-    def __init__(self, num_classes=NUM_CLASSES):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(2, 32),
-            nn.ReLU(),
-            nn.Linear(32, num_classes),
-        )
 
-    def forward(self, x):
-        return self.net(x)
+class StudentNet(MLP):
+    def __init__(self):
+        super().__init__(hidden=32, n_layers=1)
 
 
 @torch.no_grad()
@@ -205,9 +204,9 @@ def plot_history(history, method="kd"):
         outfile = "kd_training_curve.png"
     else:
         soft_label = "soft (reverse KL x T^2)"
-        loss_title = "On-policy distillation losses"
-        acc_title = "Accuracy during on-policy distillation"
-        outfile = "on_policy_training_curve.png"
+        loss_title = "Reverse-KL distillation losses"
+        acc_title = "Accuracy during reverse-KL distillation"
+        outfile = "reverse_kl_training_curve.png"
 
     ax_loss.plot(loss_epochs, history["total"], label="total (combined)")
     ax_loss.plot(loss_epochs, history["hard"], label="hard (CE)")
@@ -236,23 +235,60 @@ def plot_history(history, method="kd"):
     return outfile
 
 
+def distill(
+    teacher, init_student, method, train_loader, test_loader, device, teacher_acc
+):
+    torch.manual_seed(SEED)
+    student = copy.deepcopy(init_student)
+    before_acc = accuracy(student, test_loader, device)
+    print(f"[{method:>10}] student test acc (before) : {before_acc:.4f}")
+    optimizer = torch.optim.Adam(student.parameters(), lr=DISTILL_LR)
+
+    history = {
+        "total": [],
+        "hard": [],
+        "soft": [],
+        "student_acc": [before_acc],
+        "teacher_acc": teacher_acc,
+    }
+    for epoch in range(1, DISTILL_EPOCHS + 1):
+        stats = train_knowledge_distillation(
+            teacher,
+            student,
+            train_loader,
+            optimizer,
+            device,
+            T=T,
+            alpha=ALPHA,
+            reverse_kl=method == "reverse-kl",
+        )
+        acc = accuracy(student, test_loader, device)
+        history["total"].append(stats["total"])
+        history["hard"].append(stats["hard"])
+        history["soft"].append(stats["soft"])
+        history["student_acc"].append(acc)
+        print(
+            f"[{method:>10}] epoch {epoch:2d} | total {stats['total']:.4f} "
+            f"| hard {stats['hard']:.4f} | soft {stats['soft']:.4f} "
+            f"| student acc {acc:.4f}"
+        )
+    return history
+
+
 def main():
     parser = argparse.ArgumentParser(description="Knowledge distillation demo")
     parser.add_argument(
         "--method",
-        choices=("kd", "on-policy"),
-        default="kd",
-        help=(
-            "kd: Hinton et al. 2015 forward KL on teacher soft targets (default). "
-            "on-policy: reverse KL under the student's own distribution."
-        ),
+        choices=METHODS + ("all",),
+        default="all",
+        help="Distillation method; 'all' runs each one from the same student init.",
     )
     args = parser.parse_args()
+    methods = METHODS if args.method == "all" else (args.method,)
 
     torch.manual_seed(SEED)
     torch.cuda.manual_seed_all(SEED)
     device = torch.device("cuda")
-    print(f"method: {args.method}")
     print(f"device: {device} ({torch.cuda.get_device_name(device)})")
 
     X, y = make_synthetic_data()
@@ -274,42 +310,27 @@ def main():
     teacher_acc = accuracy(teacher, test_loader, device)
     print(f"teacher test acc (frozen): {teacher_acc:.4f}")
 
-    student = StudentNet().to(device)
-    before_acc = accuracy(student, test_loader, device)
-    print(f"student test acc (before) : {before_acc:.4f}")
-    optimizer = torch.optim.Adam(student.parameters(), lr=DISTILL_LR)
-
-    history = {
-        "total": [],
-        "hard": [],
-        "soft": [],
-        "student_acc": [before_acc],
-        "teacher_acc": teacher_acc,
-    }
-    for epoch in range(1, DISTILL_EPOCHS + 1):
-        stats = train_knowledge_distillation(
+    init_student = StudentNet().to(device)
+    results = {}
+    for i, method in enumerate(methods):
+        if i:
+            print()
+        history = distill(
             teacher,
-            student,
+            init_student,
+            method,
             train_loader,
-            optimizer,
+            test_loader,
             device,
-            T=T,
-            alpha=ALPHA,
-            on_policy=args.method == "on-policy",
+            teacher_acc,
         )
-        acc = accuracy(student, test_loader, device)
-        history["total"].append(stats["total"])
-        history["hard"].append(stats["hard"])
-        history["soft"].append(stats["soft"])
-        history["student_acc"].append(acc)
-        print(
-            f"epoch {epoch:2d} | total {stats['total']:.4f} "
-            f"| hard {stats['hard']:.4f} | soft {stats['soft']:.4f} "
-            f"| student acc {acc:.4f}"
-        )
+        outfile = plot_history(history, method=method)
+        print(f"[{method:>10}] chart saved to {outfile}")
+        results[method] = history
 
-    outfile = plot_history(history, method=args.method)
-    print(f"chart saved to {outfile}")
+    print(f"\nfinal (student test acc, teacher {teacher_acc:.4f}):")
+    for method, h in results.items():
+        print(f"{method:>10} | {h['student_acc'][-1]:.4f}")
 
 
 if __name__ == "__main__":

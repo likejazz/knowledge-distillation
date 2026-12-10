@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Knowledge distillation experiments (mock teacher/student MLP demo)"
 requires-python = ">=3.14"
 dependencies = [
-    "torch==2.14",
+    "torch==2.14.1",
     "matplotlib==3.11.1",
 ]
 

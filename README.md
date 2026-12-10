@@ -10,26 +10,21 @@ End-to-end knowledge distillation demo with a mock teacher (large MLP) and stude
 - Hard loss: standard cross-entropy of `z` at `T = 1` against true labels.
 - Combined loss: `(1 - alpha) * soft + alpha * hard` with `alpha = 0.1`.
 
-## On-policy distillation
+## Reverse KL
 
-`--method on-policy` keeps the same loop, temperature, and hard-label term, and replaces the soft objective with reverse KL under the student. That is the loss in Agarwal et al. (2024) at student-data fraction λ = 1, and the per-token reverse KL in Thinking Machines Lab (2025):
+The reverse KL run keeps the same loop, temperature, and hard-label term, and replaces the soft objective with reverse KL:
 
 - Soft loss: `T^2 * KL(q || p)`, `q = softmax(z / T)`, `p = softmax(v / T)`.
-- `KL(q || p) = E_{y ~ q}[log q(y) - log p(y)]`. With 3 classes this expectation is a sum, not a sample. A language-model trainer estimates the same quantity by sampling a token from the student and scoring it with the teacher.
-- The input `x` is still the dataset point. This classifier is one step, so a sampled class does not move a later state.
-
-```bash
-$ uv run python train_kd.py --method on-policy
-```
-
-The chart is written to `on_policy_training_curve.png`. `alpha = 0` drops the hard-label term, which is how the language-model recipes usually run this loss.
+- This is the *loss* used by on-policy distillation, but not the method. The input `x` is still the dataset point and the classifier takes one step, so the student's output never changes a later input. With no student-generated states, on-policy vs off-policy does not apply. See [On-policy distillation over sequences](#on-policy-distillation-over-sequences) for the sequence version.
 
 ## Run
 
 ```bash
 $ uv sync
-$ uv run python train_kd.py
+$ uv run train_kd.py
 ```
+
+By default it runs both KD and reverse KL from the same student initialization and writes `kd_training_curve.png` and `reverse_kl_training_curve.png`.
 
 ## Data
 
@@ -43,6 +38,42 @@ $ uv run python train_kd.py
 ## Result
 
 <img src="kd_training_curve.png" width="800" alt="KD training curve">
+
+## On-policy distillation over sequences
+
+`train_onpolicy_seq.py` distills an autoregressive student. Each token it samples becomes part of the prefix it conditions on next, so it matters which model generated the training sequences.
+
+- Data: sequences of length 16 over 10 tokens. Each sequence has a hidden mode with step size `delta ∈ {1, 3, 7}`. `y_0` is uniform, then `y_t = (y_{t-1} + delta) mod 10`, replaced by a uniform token with probability 0.05. The first transition is multimodal, and every later token depends on remembering the mode.
+- Teacher: GRU LM (hidden 128), pre-trained with cross-entropy and then frozen. Student: GRU LM (hidden 12).
+- All three methods start from the same student initialization and do not backpropagate through sampling:
+
+| `--method` | Sequences from | Loss per position t |
+|---|---|---|
+| `off-policy` | teacher | `KL(p ‖ q)` over the full vocabulary |
+| `on-policy` | student | `KL(q ‖ p)` over the full vocabulary (Agarwal et al. 2024, λ = 1) |
+| `on-policy-pg` | student | `-A_t · log q(y_t)`, `A_t = log p(y_t) - log q(y_t)` on the sampled token only (Thinking Machines Lab 2025) |
+
+```bash
+$ uv run train_onpolicy_seq.py
+```
+
+By default it runs all three methods and compares them.
+
+Final results (seed 42):
+
+| method | reverse KL on student rollouts | forward KL on teacher rollouts | consistency |
+|---|---|---|---|
+| off-policy | 2.1770 | **0.7587** | 0.7599 |
+| on-policy | **0.7845** | 1.4391 | 0.8821 |
+| on-policy-pg | 0.7901 | 1.4582 | **0.8956** |
+
+Consistency is the fraction of sampled transitions that repeat the sequence's first step size. Sampled teacher sequences score 0.91.
+
+<img src="onpolicy_seq_comparison.png" width="800" alt="On-policy vs off-policy sequence distillation">
+
+- Off-policy wins on teacher prefixes, the states it was trained on. On the student's own rollouts, its per-token error grows with position: once it makes a mistake, it sits in a prefix it never trained on, and errors compound (exposure bias). On-policy per-token error stays flat along the sequence.
+- Reverse KL is mode-seeking. Early in on-policy training (roughly the first 1,200 steps), forward KL spikes because the student collapses onto a subset of modes, then it recovers.
+- The sampled-token policy gradient tracks the full-vocabulary loss closely. It is the variant that scales to LLM vocabularies, where you only score the tokens that were sampled.
 
 ## Reference
 
