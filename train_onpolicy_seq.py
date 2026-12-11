@@ -21,6 +21,10 @@ Methods (select with --method, default all = run each and compare):
 - on-policy: sample y ~ student, minimize per-token reverse KL(q || p) on the
   student's own prefixes, summed over the full vocabulary
   (Agarwal et al. 2024, GKD with lambda = 1 and reverse KL).
+- on-policy-fw: sample y ~ student, minimize per-token forward KL(p || q) on
+  the student's own prefixes (GKD with lambda = 1 and forward KL). Same loss
+  as off-policy, only the prefixes change, so it isolates the effect of
+  on-policy sampling from the choice of divergence.
 - on-policy-pg: sample y ~ student, score only the sampled tokens. Per-token
   advantage A_t = log p(y_t | y_<t) - log q(y_t | y_<t), policy-gradient loss
   -A_t * log q(y_t | y_<t) (Thinking Machines Lab 2025). No credit from future
@@ -61,7 +65,7 @@ N_EVAL = 4096
 
 BOS = V  # extra input-only token that starts every sequence
 
-METHODS = ("off-policy", "on-policy", "on-policy-pg")
+METHODS = ("off-policy", "on-policy", "on-policy-fw", "on-policy-pg")
 
 
 def make_synthetic_data(n, seed=SEED):
@@ -145,7 +149,7 @@ def distill_step(teacher, student, optimizer, method, device):
         log_p = F.log_softmax(teacher(y), dim=-1)
     log_q = F.log_softmax(student(y), dim=-1)
 
-    if method == "off-policy":
+    if method in ("off-policy", "on-policy-fw"):
         loss = per_token_kl(log_p, log_q).sum(1).mean()
     elif method == "on-policy":
         loss = per_token_kl(log_q, log_p).sum(1).mean()
