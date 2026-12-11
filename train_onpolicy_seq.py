@@ -179,15 +179,14 @@ def evaluate(teacher, student, device):
     y_q = student.sample(N_EVAL, device)
     log_p = F.log_softmax(teacher(y_q), dim=-1)
     log_q = F.log_softmax(student(y_q), dim=-1)
-    rkl_pos = per_token_kl(log_q, log_p).mean(0)
+    rkl = per_token_kl(log_q, log_p).sum(1).mean()
     # Forward KL on teacher rollouts: the states seen by off-policy training.
     y_p = teacher.sample(N_EVAL, device)
     fkl = per_token_kl(
         F.log_softmax(teacher(y_p), dim=-1), F.log_softmax(student(y_p), dim=-1)
     )
     return {
-        "reverse_kl": rkl_pos.sum().item(),
-        "reverse_kl_pos": rkl_pos.cpu(),
+        "reverse_kl": rkl.item(),
         "forward_kl": fkl.sum(1).mean().item(),
         "consistency": consistency(y_q),
     }
@@ -198,13 +197,12 @@ def distill(teacher, init_student, method, device):
     student = copy.deepcopy(init_student)
     student.gru.flatten_parameters()
     optimizer = torch.optim.Adam(student.parameters(), lr=DISTILL_LR)
-    history = {"step": [], "reverse_kl": [], "forward_kl": [], "consistency": []}
+    history = {"step": [], "consistency": []}
 
     def log(step):
         ev = evaluate(teacher, student, device)
         history["step"].append(step)
-        for k in ("reverse_kl", "forward_kl", "consistency"):
-            history[k].append(ev[k])
+        history["consistency"].append(ev["consistency"])
         if step % (EVAL_EVERY * 5) == 0:
             print(
                 f"[{method:>12}] step {step:4d} "
@@ -224,32 +222,15 @@ def distill(teacher, init_student, method, device):
 
 
 def plot_results(results, teacher_cons):
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
-    ax_rkl, ax_fkl, ax_pos, ax_cons = axes.flat
-    positions = list(range(SEQ_LEN))
-
+    fig, ax = plt.subplots(figsize=(8, 5))
     for method, h in results.items():
-        ax_rkl.plot(h["step"], h["reverse_kl"], label=method)
-        ax_fkl.plot(h["step"], h["forward_kl"], label=method)
-        ax_cons.plot(h["step"], h["consistency"], label=method)
-        ax_pos.plot(positions, h["final"]["reverse_kl_pos"], marker="o", ms=3, label=method)
-
-    ax_rkl.set_title("Sequence reverse KL(q || p) on student rollouts")
-    ax_fkl.set_title("Sequence forward KL(p || q) on teacher rollouts")
-    ax_pos.set_title("Per-position reverse KL on student rollouts (final)")
-    ax_cons.set_title("Student sample consistency (same step size)")
-    ax_cons.axhline(teacher_cons, color="gray", linestyle="--", label="teacher")
-
-    for ax in (ax_rkl, ax_fkl, ax_cons):
-        ax.set_xlabel("distill step")
-    ax_rkl.set_ylabel("nats / sequence")
-    ax_fkl.set_ylabel("nats / sequence")
-    ax_pos.set_xlabel("token position t")
-    ax_pos.set_ylabel("nats / token")
-    ax_cons.set_ylabel("fraction of transitions")
-    for ax in axes.flat:
-        ax.grid(alpha=0.3)
-        ax.legend()
+        ax.plot(h["step"], h["consistency"], label=method)
+    ax.axhline(teacher_cons, color="gray", linestyle="--", label="teacher")
+    ax.set_title("Student sample consistency (same step size)")
+    ax.set_xlabel("distill step")
+    ax.set_ylabel("fraction of transitions")
+    ax.grid(alpha=0.3)
+    ax.legend()
 
     fig.tight_layout()
     outfile = "onpolicy_seq_comparison.png"
